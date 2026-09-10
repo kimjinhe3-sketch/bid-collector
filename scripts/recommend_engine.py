@@ -292,7 +292,12 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
     if len(items) < 3:
         return None
     sjs = [x["_sj"] for x in items if x["_sj"] is not None]
-    ms = [x["_m"] for x in items]
+    # 하한율 조건화 (2026-09-10): 낙찰자 마진 행태는 하한율 제도(87.745/84.245…)별로
+    # 달라, 같은 하한율 건만으로 분포를 만들면 봉우리가 선명해지고 산포가 줄어
+    # 게이트 통과율(커버리지)도 오른다. 백테스트: 관심 적중권 5.08→5.58%, 커버 68→81%.
+    same_lw = [x for x in items if round(x["_lw"], 3) == round(lower, 3)]
+    ms_src = same_lw if len(same_lw) >= 5 else items
+    ms = [x["_m"] for x in ms_src]
     exp_sj = statistics.median(sjs) if sjs else 100.0
 
     # ── 저가 위험 게이트 (2026-08-26): 저가 수주 = 낙찰돼도 원가 리스크 ──
@@ -304,9 +309,8 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
         return None
 
     # 적중권률 조준 — p25(안전빵)에서 최빈(낙찰자 밀집 지점)으로 (2026-08-26).
-    # 공사는 낙찰 마진이 하한에 촘촘히 밀집해 정밀 빈(0.002)이 유리 (2026-08-28):
-    # 관심그룹 백테스트 1,021건 적중권 4.0→5.2% (관심그룹 79%가 공사 — 핵심 레버)
-    margin = _mode(ms, 0.002 if div == "공사" else 0.005)
+    # 정밀 빈 0.002 전 공종 확대 (2026-09-10, 하한율 조건화와 세트 — V3 백테스트).
+    margin = _mode(ms, 0.002)
 
     # 매트릭스 셀 선별 보정 — 이탈률 높은 (공종×기관유형) 셀만 실전 오차만큼 조정
     ccorr = (cell_corr or {}).get((div, otype))
