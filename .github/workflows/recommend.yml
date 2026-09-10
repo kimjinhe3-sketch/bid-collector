@@ -39,6 +39,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: 추천 채점 (개찰 완료건 — lesson learned 성적 누적)
+        id: score
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python -m scripts.score_recommendations
@@ -48,3 +49,11 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python -m scripts.recommend_engine
+
+      # 채점이 죽어도 워크플로가 초록불이던 침묵 장애 방지 (2026-09-10):
+      # 추천 계산은 그대로 진행하되, 채점 실패면 실행을 빨간불로 표시.
+      - name: 채점 실패 표면화
+        if: steps.score.outcome == 'failure'
+        run: |
+          echo "::error::채점(score_recommendations) 실패 — 리뷰보드 갱신 중단 상태"
+          exit 1

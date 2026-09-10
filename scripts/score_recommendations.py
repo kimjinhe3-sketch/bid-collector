@@ -101,6 +101,10 @@ WHERE r.decision_method LIKE '%적격%'
   AND r.win_bid_rate IS NOT NULL AND r.win_lower_rate IS NOT NULL
   AND r.planned_price > 0 AND c.rec_bid_amount > 0
   AND (r.win_bid_rate - r.win_lower_rate) BETWEEN 0 AND 15
+  -- 유효율 폭주 가드 (2026-09-10): 이상 예정가격 건이 NUMERIC(8,4) 한계를 넘겨
+  -- numeric field overflow 로 채점 전체가 죽던 사고 방지. 0~999.9% 밖은 데이터 이상.
+  AND e.eff BETWEEN 0 AND 999.9
+  AND (e.eff2 IS NULL OR e.eff2 BETWEEN 0 AND 999.9)
 ON CONFLICT (bid_no) DO NOTHING
 """
 
