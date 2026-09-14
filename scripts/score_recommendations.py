@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS bid_trade_stats (
     hist        JSONB,              -- [{"b":버킷시작(%), "c":건수}] 0.5%p 폭, 75~105
     updated_at  TIMESTAMPTZ DEFAULT NOW()
 );
+-- 공종 집중 분석 팝업용 정밀 데이터 (2026-09-14): 0.05%p 확대 히스토그램,
+-- 하한율별 마진 구성, 월별 추이
+ALTER TABLE bid_trade_stats ADD COLUMN IF NOT EXISTS detail JSONB;
 -- 문제 세그먼트 자동 감지 결과 → 추천 엔진이 읽어 강등/보류
 CREATE TABLE IF NOT EXISTS bid_seg_feedback (
     seg_key     TEXT PRIMARY KEY,     -- 공종|세그레벨|기관유형
@@ -232,7 +235,8 @@ def main() -> int:
 
             # ── 공종(업종)별 낙찰 분포 집계 (리뷰보드 분포도, 감리·물품 제외) ──
             cur.execute(
-                "SELECT title, win_bid_rate, win_bid_amount FROM bid_results "
+                "SELECT title, win_bid_rate, win_bid_amount, win_lower_rate, open_result_date "
+                "FROM bid_results "
                 "WHERE bsns_div != '물품' AND title NOT LIKE '%%감리%%' "
                 "  AND win_bid_rate BETWEEN 60 AND 110 AND win_bid_amount > 0")
             TRADES = ("전기", "정보통신", "통신", "소방", "기계설비", "건축",
@@ -247,28 +251,61 @@ def main() -> int:
             agg: dict[str, dict] = {}
             for row in cur.fetchall():
                 tr = _trade(row["title"] or "")
-                a = agg.setdefault(tr, {"rates": [], "amt": 0})
-                a["rates"].append(float(row["win_bid_rate"]))
+                a = agg.setdefault(tr, {"rows": [], "amt": 0})
+                lwx = float(row["win_lower_rate"]) if row["win_lower_rate"] is not None else None
+                a["rows"].append((float(row["win_bid_rate"]), lwx,
+                                  (row["open_result_date"] or "")[:7]))
                 a["amt"] += int(row["win_bid_amount"])
             import json as _j
             import statistics as _st
             for tr, a in agg.items():
-                rs = sorted(a["rates"])
+                rs = sorted(v for v, _, _ in a["rows"])
                 nq = len(rs)
+                med = round(_st.median(rs), 4)
                 hist_c: dict[float, int] = {}
                 for v in rs:
                     b = min(max(int((v - 75) / 0.5), 0), 59) * 0.5 + 75
                     hist_c[b] = hist_c.get(b, 0) + 1
                 hist = [{"b": round(b, 1), "c": c} for b, c in sorted(hist_c.items())]
+                # ── 집중 분석 detail ──
+                # 확대 히스토그램: 중앙 ±1.5%p, 0.05%p 버킷
+                lo0 = med - 1.5
+                fine_c: dict[int, int] = {}
+                for v in rs:
+                    if lo0 <= v < lo0 + 3.0:
+                        i = int((v - lo0) / 0.05)
+                        fine_c[i] = fine_c.get(i, 0) + 1
+                fine = [{"b": round(lo0 + i * 0.05, 4), "c": c} for i, c in sorted(fine_c.items())]
+                # 하한율별 마진 구성 (상위 5개 하한율)
+                by_lw: dict[float, list] = {}
+                for v, lwx, _m in a["rows"]:
+                    if lwx is not None and 0 <= v - lwx <= 15:
+                        by_lw.setdefault(round(lwx, 3), []).append(v - lwx)
+                lowers = []
+                for lwv, marg in sorted(by_lw.items(), key=lambda kv: -len(kv[1]))[:5]:
+                    mm = sorted(marg)
+                    k = len(mm)
+                    lowers.append({"lwr": lwv, "n": k,
+                                   "med_m": round(_st.median(mm), 4),
+                                   "p25_m": round(mm[k // 4], 4), "p75_m": round(mm[k * 3 // 4], 4)})
+                # 월별 추이 (최근 4개월)
+                by_mon: dict[str, list] = {}
+                for v, _l, mon in a["rows"]:
+                    if mon:
+                        by_mon.setdefault(mon, []).append(v)
+                monthly = [{"m": m, "n": len(vv), "med": round(_st.median(vv), 4)}
+                           for m, vv in sorted(by_mon.items())[-4:]]
+                detail = _j.dumps({"fine": fine, "fine_from": round(lo0, 4),
+                                   "lowers": lowers, "monthly": monthly})
                 cur.execute(
-                    "INSERT INTO bid_trade_stats (trade, n, amount_sum, med_rate, p25_rate, p75_rate, hist, updated_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,NOW()) "
+                    "INSERT INTO bid_trade_stats (trade, n, amount_sum, med_rate, p25_rate, p75_rate, hist, detail, updated_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NOW()) "
                     "ON CONFLICT (trade) DO UPDATE SET n=EXCLUDED.n, amount_sum=EXCLUDED.amount_sum, "
                     "  med_rate=EXCLUDED.med_rate, p25_rate=EXCLUDED.p25_rate, p75_rate=EXCLUDED.p75_rate, "
-                    "  hist=EXCLUDED.hist, updated_at=NOW()",
-                    (tr, nq, a["amt"], round(_st.median(rs), 4),
-                     round(rs[nq // 4], 4), round(rs[nq * 3 // 4], 4), _j.dumps(hist)))
-            print(f"[score] 공종별 분포 집계: {len(agg)}개 업종, {sum(len(a['rates']) for a in agg.values()):,}건")
+                    "  hist=EXCLUDED.hist, detail=EXCLUDED.detail, updated_at=NOW()",
+                    (tr, nq, a["amt"], med,
+                     round(rs[nq // 4], 4), round(rs[nq * 3 // 4], 4), _j.dumps(hist), detail))
+            print(f"[score] 공종별 분포 집계: {len(agg)}개 업종, {sum(len(a['rows']) for a in agg.values()):,}건")
             conn.commit()
             for days, label in ((7, "최근 7일"), (30, "최근 30일")):
                 cur.execute(SUMMARY_SQL % days)
