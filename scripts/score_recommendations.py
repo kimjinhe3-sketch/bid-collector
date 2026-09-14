@@ -54,6 +54,17 @@ ALTER TABLE bid_rec_scores ADD COLUMN IF NOT EXISTS div TEXT;         -- 공종
 -- 리뷰보드 금액 차이 표시용 (2026-08-26): 추천 투찰금액 vs 실제 낙찰금액
 ALTER TABLE bid_rec_scores ADD COLUMN IF NOT EXISTS rec_bid_amount BIGINT;
 ALTER TABLE bid_rec_scores ADD COLUMN IF NOT EXISTS win_bid_amount BIGINT;
+-- 공종(업종)별 낙찰 분포 집계 — 리뷰보드 분포도 섹션용 (2026-09-14, 감리·물품 제외)
+CREATE TABLE IF NOT EXISTS bid_trade_stats (
+    trade       TEXT PRIMARY KEY,   -- 전기/통신/소방/기계설비/건축/토목/조경/산림/포장/기타
+    n           INT,
+    amount_sum  NUMERIC,            -- 낙찰금액 합계 (원)
+    med_rate    NUMERIC(8,4),
+    p25_rate    NUMERIC(8,4),
+    p75_rate    NUMERIC(8,4),
+    hist        JSONB,              -- [{"b":버킷시작(%), "c":건수}] 0.5%p 폭, 75~105
+    updated_at  TIMESTAMPTZ DEFAULT NOW()
+);
 -- 문제 세그먼트 자동 감지 결과 → 추천 엔진이 읽어 강등/보류
 CREATE TABLE IF NOT EXISTS bid_seg_feedback (
     seg_key     TEXT PRIMARY KEY,     -- 공종|세그레벨|기관유형
@@ -218,6 +229,46 @@ def main() -> int:
             bad = cur.fetchall()
             for b in bad:
                 print(f"[score] ⚠ 문제 세그먼트: {b['seg_key']} n={b['n']} flag={b['flag']} |오차|중앙={b['med_absdiff']}")
+
+            # ── 공종(업종)별 낙찰 분포 집계 (리뷰보드 분포도, 감리·물품 제외) ──
+            cur.execute(
+                "SELECT title, win_bid_rate, win_bid_amount FROM bid_results "
+                "WHERE bsns_div != '물품' AND title NOT LIKE '%%감리%%' "
+                "  AND win_bid_rate BETWEEN 60 AND 110 AND win_bid_amount > 0")
+            TRADES = ("전기", "정보통신", "통신", "소방", "기계설비", "건축",
+                      "토목", "조경", "숲가꾸기", "산림", "포장")
+
+            def _trade(t):
+                for k in TRADES:
+                    if k in t:
+                        return {"정보통신": "통신", "숲가꾸기": "산림"}.get(k, k)
+                return "기타"
+
+            agg: dict[str, dict] = {}
+            for row in cur.fetchall():
+                tr = _trade(row["title"] or "")
+                a = agg.setdefault(tr, {"rates": [], "amt": 0})
+                a["rates"].append(float(row["win_bid_rate"]))
+                a["amt"] += int(row["win_bid_amount"])
+            import json as _j
+            import statistics as _st
+            for tr, a in agg.items():
+                rs = sorted(a["rates"])
+                nq = len(rs)
+                hist_c: dict[float, int] = {}
+                for v in rs:
+                    b = min(max(int((v - 75) / 0.5), 0), 59) * 0.5 + 75
+                    hist_c[b] = hist_c.get(b, 0) + 1
+                hist = [{"b": round(b, 1), "c": c} for b, c in sorted(hist_c.items())]
+                cur.execute(
+                    "INSERT INTO bid_trade_stats (trade, n, amount_sum, med_rate, p25_rate, p75_rate, hist, updated_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,NOW()) "
+                    "ON CONFLICT (trade) DO UPDATE SET n=EXCLUDED.n, amount_sum=EXCLUDED.amount_sum, "
+                    "  med_rate=EXCLUDED.med_rate, p25_rate=EXCLUDED.p25_rate, p75_rate=EXCLUDED.p75_rate, "
+                    "  hist=EXCLUDED.hist, updated_at=NOW()",
+                    (tr, nq, a["amt"], round(_st.median(rs), 4),
+                     round(rs[nq // 4], 4), round(rs[nq * 3 // 4], 4), _j.dumps(hist)))
+            print(f"[score] 공종별 분포 집계: {len(agg)}개 업종, {sum(len(a['rates']) for a in agg.values()):,}건")
             conn.commit()
             for days, label in ((7, "최근 7일"), (30, "최근 30일")):
                 cur.execute(SUMMARY_SQL % days)
