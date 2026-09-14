@@ -319,7 +319,17 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
 
     # 적중권률 조준 — p25(안전빵)에서 최빈(낙찰자 밀집 지점)으로 (2026-08-26).
     # 정밀 빈 0.002 전 공종 확대 (2026-09-10, 하한율 조건화와 세트 — V3 백테스트).
-    margin = _mode(ms, 0.002)
+    # 적응형 추정기 (2026-09-14): 공사 마진 분포는 뾰족한 봉우리(감리류)와
+    # 매끈한 언덕(전기공사: 최빈 점유 2%, IQR 0.13%p)이 섞여 있다. 매끈한
+    # 분포에 최빈은 고분산 추정 — 최빈 점유 <10% 인 공사는 중앙값 조준.
+    # 백테스트: 전기공사 적중권 1.77→3.80%, 관심 이탈이하 46.5→42.6%.
+    _mc = Counter(round(m / 0.002) * 0.002 for m in ms).most_common(1)[0]
+    if div == "공사" and _mc[1] / len(ms) < 0.10:
+        margin = statistics.median(ms)
+        estimator = "중앙값(매끈한 분포)"
+    else:
+        margin = _mc[0]
+        estimator = "최빈"
 
     # 매트릭스 셀 선별 보정 — 이탈률 높은 (공종×기관유형) 셀만 실전 오차만큼 조정
     ccorr = (cell_corr or {}).get((div, otype))
@@ -381,7 +391,7 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
             "base_src": "공고" if actual_base else "추정",
             "lower_mode_share": round(lower_conf, 3), "lower_n": lower_n,
             "seg_feedback": fb_flag, "dial": dial, "spread": round(spread, 3),
-            "cell_corr": ccorr,
+            "cell_corr": ccorr, "estimator": estimator,
             "base_ratio": round(ratio, 4), "band": band, "org_type": otype,
             "margin_p25_p50_p75": [round(_q(ms, p), 3) for p in (0.25, 0.5, 0.75)],
             "sajeong_iqr": [round(_q(sjs, p), 3) for p in (0.25, 0.75)] if len(sjs) >= 4 else None,
