@@ -224,17 +224,23 @@ def load_cell_corr(cur) -> dict[tuple[str, str], float]:
     for r in cur.fetchall():
         cells[(r["div"], r["org_type"])].append(float(r["diff"]))
     out: dict[tuple[str, str], float] = {}
+    strict: set[tuple[str, str]] = set()
     for key, errs in cells.items():
         errs = errs[-80:]
         if len(errs) < 20:
             continue
         hz = sum(1 for e in errs if abs(e) <= 0.005) / len(errs)
         outr = sum(1 for e in errs if abs(e) > 0.1) / len(errs)
+        # 악성 셀 게이트 강화 (2026-09-14): 적중 안 되고 이탈만 쌓이는 셀은
+        # 산포 임계를 절반(0.5)으로 — 예측 안 되는 구역 추천을 더 보수적으로.
+        # 백테스트: 관심 이탈이하 46.8→46.4% / 저가 4.5→4.1% / 적중권 유지.
+        if hz < 0.03 and outr > 0.55:
+            strict.add(key)
         if hz < 0.03 and outr > 0.6:
             corr = max(-0.1, min(-statistics.median(errs), 1.0))
             if abs(corr) >= 0.01:
                 out[key] = round(corr, 4)
-    return out
+    return out, strict
 
 
 def load_seg_feedback(cur) -> dict[str, str]:
@@ -260,7 +266,8 @@ def load_active_bids(cur) -> list[dict]:
 
 
 def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = None,
-              cell_corr: dict[tuple[str, str], float] | None = None) -> dict | None:
+              cell_corr: dict[tuple[str, str], float] | None = None,
+              strict_cells: set[tuple[str, str]] | None = None) -> dict | None:
     div = BID_TYPE_MAP.get(bid["bid_type"])
     if not div:
         return None
@@ -305,7 +312,9 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
     # 어떤 값을 내도 저가/고가 도박 (산포>3 구간 실측 저가율 38.8%).
     # 이런 공고는 추천을 보류한다 — 백테스트: 저가율 21.4→11% 수준.
     spread = _q(ms, 0.90) - _mode(ms)
-    if spread > 1.0:
+    # 악성 셀(적중 없고 이탈만 쌓임)은 임계 절반 — 예측 불가 구역 보수화 (2026-09-14)
+    gate_th = 0.5 if (strict_cells and (div, otype) in strict_cells) else 1.0
+    if spread > gate_th:
         return None
 
     # 적중권률 조준 — p25(안전빵)에서 최빈(낙찰자 밀집 지점)으로 (2026-08-26).
@@ -396,13 +405,16 @@ def main() -> int:
             feedback = load_seg_feedback(cur)
             if feedback:
                 print(f"[recommend_engine] 세그먼트 피드백 반영: {len(feedback)}건 {feedback}")
-            cell_corr = load_cell_corr(cur)
+            cell_corr, strict_cells = load_cell_corr(cur)
             if cell_corr:
                 print(f"[recommend_engine] 매트릭스 셀 보정: "
                       + ", ".join(f"{d}·{o} {c:+.2f}%p" for (d, o), c in sorted(cell_corr.items())))
+            if strict_cells:
+                print(f"[recommend_engine] 악성 셀 게이트 강화(임계 0.5): "
+                      + ", ".join(f"{d}·{o}" for d, o in sorted(strict_cells)))
             logger.info("학습 %d건 / 대상 공고 %d건", len(results), len(bids))
 
-            recs = [r for r in (recommend(b, book, feedback, cell_corr) for b in bids) if r]
+            recs = [r for r in (recommend(b, book, feedback, cell_corr, strict_cells) for b in bids) if r]
             cols = ("source", "bid_no", "rec_bid_rate", "rec_bid_amount",
                     "rec_bid_amount_v2", "expected_sajeong_v2", "est_lower_rate",
                     "expected_sajeong", "margin", "confidence", "sample_count", "rationale")
