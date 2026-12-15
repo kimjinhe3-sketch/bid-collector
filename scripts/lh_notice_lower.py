@@ -45,13 +45,15 @@ CONSEC_FAIL_STOP = 5  # 연속 실패가 이만큼이면 접속 문제 — 남�
 
 UPSERT_SQL = (
     "INSERT INTO lh_notice_lower (bid_no, bid_degree, job_code, lower_rate, status, "
-    "  file_name, note, parser_ver, tries, checked_at) "
+    "  file_name, note, parser_ver, tries, a_amount, excl_base, rule98_eok, checked_at) "
     "VALUES (%(bid_no)s, %(bid_degree)s, %(job_code)s, %(lower_rate)s, %(status)s, "
-    "  %(file_name)s, %(note)s, %(parser_ver)s, %(tries)s, NOW()) "
+    "  %(file_name)s, %(note)s, %(parser_ver)s, %(tries)s, %(a_amount)s, %(excl_base)s, "
+    "  %(rule98_eok)s, NOW()) "
     "ON CONFLICT (bid_no) DO UPDATE SET bid_degree=EXCLUDED.bid_degree, "
     "  job_code=EXCLUDED.job_code, lower_rate=EXCLUDED.lower_rate, status=EXCLUDED.status, "
     "  file_name=EXCLUDED.file_name, note=EXCLUDED.note, parser_ver=EXCLUDED.parser_ver, "
-    "  tries=EXCLUDED.tries, checked_at=NOW()"
+    "  tries=EXCLUDED.tries, a_amount=EXCLUDED.a_amount, excl_base=EXCLUDED.excl_base, "
+    "  rule98_eok=EXCLUDED.rule98_eok, checked_at=NOW()"
 )
 
 
@@ -104,8 +106,11 @@ def process(bid: str, prev: dict | None,
                 "job_code": getattr(e, "code", None) or (prev.get("job_code") if prev else None),
                 "lower_rate": None, "status": "error", "file_name": None,
                 "note": f"{type(e).__name__}: {str(e)[:160]}",
-                "parser_ver": None, "tries": old_tries + 1}, "error"
-    return {**res, "bid_no": bid, "tries": 0}, res["status"]
+                "parser_ver": None, "tries": old_tries + 1,
+                "a_amount": None, "excl_base": None, "rule98_eok": None}, "error"
+    row = {"a_amount": None, "excl_base": None, "rule98_eok": None, **res,
+           "bid_no": bid, "tries": 0}
+    return row, res["status"]
 
 
 def main() -> int:

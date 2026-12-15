@@ -42,7 +42,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0"}
 # 정상 하한율 범위(%) — 적격심사 하한율은 이 안에 든다
 RATE_RANGE = (70.0, 100.0)
 # 본문 읽기 방식의 판 — 읽는 법을 고치면 올린다. 판이 다른 캐시 줄은 공고문을 다시 읽는다.
-PARSER_VERSION = 1
+PARSER_VERSION = 2  # 2: 공사 공고문의 A금액 · 낙찰제외기준금액 · 98% 기준도 읽음 (2026-12-15)
 # 결과가 굳는 상태(차수가 그대로면 다시 받지 않는다). 그 밖(error 등)은 다시 시도한다.
 FINAL_STATUSES = ("ok", "none", "ambiguous", "nofile", "unreadable")
 # 추천에 쓰는 값의 유효 시간 — 마지막으로 확인한 지 이만큼 지난 'ok' 값은 추천 엔진이 쓰지 않는다
@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS lh_notice_lower (
     tries       INTEGER NOT NULL DEFAULT 0,
     checked_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE lh_notice_lower ADD COLUMN IF NOT EXISTS a_amount BIGINT;
+ALTER TABLE lh_notice_lower ADD COLUMN IF NOT EXISTS excl_base BIGINT;
+ALTER TABLE lh_notice_lower ADD COLUMN IF NOT EXISTS rule98_eok INTEGER;
 """
 
 
@@ -125,6 +128,70 @@ def decide(rates: list[float], nearby: list[float] | None = None
     if len(allv) > 1:
         return "ambiguous", None, "여러 값: " + ", ".join(f"{v:g}" for v in allv)
     return "ok", uniq[0], f"{len(rates)}곳 일치"
+
+
+# ── 공사 공고문의 A금액 · 낙찰제외기준금액 · 98% 기준 (2026-12-15) ─────────────
+# 실제 하한선은 낙찰하한율선(A금액 + (예정가격 − A금액) × 하한율)과 98% 선(예정가격 100억원
+# 미만이면 낙찰제외기준금액 × 사정률 × 98%) 중 높은 쪽이다 — 둘 다 공고문에 금액이 적혀 있다.
+# 실제 문형(2026-12-15 공고문 29건):
+#   「※ 낙찰제외기준금액 : 7,557,035,595원(기초금액 중 …)」 · 「* 낙찰제외기준금액: 1,230,862,003원 (…)」 ·
+#   「낙찰제외기준금액 : 기초금액 중 … 합산한 금액(6,081,102,000원)」
+#   「※ A금액(가격점수제외금액) : 562,594,486원(…)」 · 「※ A(가격심사제외)금액: 35,163,783원 […]」 ·
+#   「A금액(가격심사제외 금액) : 국민연금, … 의 합산액(443,511,797원)」 · 「… 합산액457,178,738(원)」
+#   「예정가격이 100억원 미만인 경우에는 … 98% 미만인 경우에는 낙찰자 및 심사대상에서 제외」
+# 이름표 뒤 일정 글자 안의 첫 금액만 본다 — 금액이 안 적힌 공고(정의만 있음)는 None.
+# 「낙찰제외기준금액 : N원」 · 「낙찰제외기준금액(N원)에 대하여」(2604518) 두 꼴
+_XBASE_LABEL = re.compile(r"낙\s*찰\s*제\s*외\s*기\s*준\s*금\s*액\s*\*?\s*"
+                          r"(?:[:：]|\(\s*(?=[\d,]{6,}\s*원))")
+_A_LABEL = re.compile(
+    r"A\s*(?:금\s*액)?\s*\(\s*가\s*격\s*(?:점\s*수|심\s*사)\s*제\s*외\s*(?:금\s*액)?\s*\)"
+    r"\s*(?:금\s*액)?\s*\*?\s*[:：]")
+_WON_RE = re.compile(r"([\d,]{5,})\s*\(?\s*원")
+_RULE98_RE = re.compile(r"예\s*정\s*가\s*격\s*이\s*(\d{2,4})\s*억\s*원\s*미\s*만")
+_PCT98_RE = re.compile(r"98\s*%\s*미\s*만")
+
+
+def _amount_after(label: re.Pattern, text: str, window: int, min_digits: int
+                  ) -> tuple[int | None, str]:
+    """이름표 뒤 window 글자(다음 이름표가 나오면 거기까지) 안의 금액 — 한 이름표 뒤에 서로 다른
+    금액이 둘 이상이면(항목별 금액 · 기초금액이 먼저 나오는 꼴) 어느 것이 그 값인지 못 가리므로
+    「여러 금액」으로 보류한다(2026-12-15 타스 10차 · 그날 공사 공고문 19건은 모두 금액 하나)."""
+    vals, crowded = [], False
+    for m in label.finditer(text):
+        seg = text[m.end(): m.end() + window]
+        nxt = [n.start() for n in (_A_LABEL.search(seg), _XBASE_LABEL.search(seg)) if n]
+        if nxt:
+            seg = seg[:min(nxt)]
+        amts = {int(a.group(1).replace(",", "")) for a in _WON_RE.finditer(seg)
+                if len(a.group(1).replace(",", "")) >= min_digits}
+        if len(amts) > 1:
+            crowded = True
+        elif amts:
+            vals.append(amts.pop())
+    if crowded:
+        return None, "여러 금액"
+    uniq = sorted(set(vals))
+    if not uniq:
+        return None, "없음"
+    if len(uniq) > 1:
+        return None, "여러 값"
+    return uniq[0], "ok"
+
+
+def extract_cost_terms(text: str) -> dict:
+    """공고문 → {'a_amount', 'excl_base', 'rule98_eok', 'cost_note'}.
+    rule98_eok: 98% 기준이 걸리는 예정가격 상한(억원) · 0 = 98% 문구는 있는데 상한을 못 가림
+    (엔진은 늘 적용으로 본다) · None = 98% 기준 없음."""
+    t = re.sub(r"\s+", " ", text or "")
+    x, xn = _amount_after(_XBASE_LABEL, t, 200, 6)
+    a, an = _amount_after(_A_LABEL, t, 260, 5)
+    rule = None
+    if _PCT98_RE.search(t) and "낙찰제외기준금액" in t.replace(" ", ""):
+        eoks = sorted({int(m.group(1)) for m in _RULE98_RE.finditer(t)})
+        rule = eoks[0] if len(eoks) == 1 else 0
+    return {"a_amount": a, "excl_base": x, "rule98_eok": rule,
+            "cost_note": f"A금액 {an} · 낙찰제외기준금액 {xn} · 98% 기준 "
+                         + ("없음" if rule is None else f"{rule}억 미만" if rule else "상한 불명")}
 
 
 # ── 전자조달 화면 읽기 ─────────────────────────────────────────────────────
@@ -370,15 +437,20 @@ def _post(session, path: str, params: dict, referer: str, timeout: int = 30,
     raise last
 
 
-def _result(degree, code, status, rate=None, file_name=None, note=None) -> dict:
+def _result(degree, code, status, rate=None, file_name=None, note=None,
+            terms: dict | None = None) -> dict:
+    terms = terms or {}
     return {"bid_degree": degree, "job_code": code, "status": status, "lower_rate": rate,
-            "file_name": file_name, "note": note, "parser_ver": PARSER_VERSION}
+            "file_name": file_name, "note": note, "parser_ver": PARSER_VERSION,
+            "a_amount": terms.get("a_amount"), "excl_base": terms.get("excl_base"),
+            "rule98_eok": terms.get("rule98_eok")}
 
 
 def fetch_notice_lower(session, bid_no: str, prev: dict | None = None,
                        pause: float = 1.0,
                        sleep: Callable[[float], None] = time.sleep) -> dict:
-    """공고번호 → {'bid_degree','job_code','status','lower_rate','file_name','note','parser_ver'}.
+    """공고번호 → {'bid_degree','job_code','status','lower_rate','file_name','note','parser_ver',
+    'a_amount','excl_base','rule98_eok'}.
 
     prev 가 결과가 굳은 상태이고 차수·읽기 판이 그대로면 공고문을 다시 받지 않고
     prev 값을 돌려준다(목록 한 번만 본다).
@@ -396,7 +468,7 @@ def fetch_notice_lower(session, bid_no: str, prev: dict | None = None,
     if (prev and prev.get("bid_degree") == degree and prev.get("status") in FINAL_STATUSES
             and prev.get("parser_ver") == PARSER_VERSION):
         return _result(degree, code, prev["status"], prev.get("lower_rate"),
-                       prev.get("file_name"), prev.get("note"))
+                       prev.get("file_name"), prev.get("note"), terms=prev)
     path = DETAIL_PATHS.get(code)
     if not path:
         return _result(degree, code, "nofile", note=f"모르는 업무구분 코드 {code}")
@@ -434,4 +506,5 @@ def fetch_notice_lower(session, bid_no: str, prev: dict | None = None,
         return _result(degree, code, "unreadable", file_name=orig,
                        note=f"본문 읽기 실패: {type(e).__name__} {str(e)[:80]}")
     status, rate, note = decide(extract_lower_rates(text), nearby_rates(text))
-    return _result(degree, code, status, rate, orig, note)
+    terms = extract_cost_terms(text)
+    return _result(degree, code, status, rate, orig, f"{note} · {terms['cost_note']}", terms=terms)

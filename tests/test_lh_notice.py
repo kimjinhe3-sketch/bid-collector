@@ -392,7 +392,9 @@ def test_fetch_reads_latest_degree_notice():
     res = _fetch(sess)
     assert res == {"bid_degree": "01", "job_code": "20", "status": "ok", "lower_rate": 88.745,
                    "file_name": "(정정공고)입찰공고문(시흥거모 책임감리용역).hwpx",
-                   "note": "1곳 일치", "parser_ver": L.PARSER_VERSION}
+                   "note": "1곳 일치 · A금액 없음 · 낙찰제외기준금액 없음 · 98% 기준 없음",
+                   "a_amount": None, "excl_base": None, "rule98_eok": None,
+                   "parser_ver": L.PARSER_VERSION}
     assert _paths(sess) == [L.LIST_PATH, L.DETAIL_PATHS["20"], L.DOWNLOAD_PATH]
     assert sess.calls[0][1] == {"s_bidNum": "2604254"}
     assert sess.calls[1][1] == {"bidNum": "2604254", "bidDegree": "01", "cstrtnJobGbCd": "20",
@@ -495,3 +497,84 @@ def test_post_retries_once_then_raises():
     sess = _Session(fail=[ConnectionError("1"), ConnectionError("2")])
     with pytest.raises(ConnectionError):
         L._post(sess, L.LIST_PATH, {}, "ref", sleep=lambda s: None)
+
+
+# ── 공사 공고문의 A금액 · 낙찰제외기준금액 · 98% 기준 (2026-12-15) ──────────────────
+# 문형은 2026-12-15 LH 시설공사 공고문(2604486 · 2604518 · 2604479)에서 옮겼다.
+_GONGSA = (
+    "8. 예정가격 결정방법 가. 복수예비가격은 기초금액에서 A금액을 제외한 금액의 98%~102% 범위 내에서 "
+    "작성 후 A금액을 합산하며 … ※ A금액(가격점수제외금액) : 173,855,737원(국민건강보험료, "
+    "국민연금보험료, 노인장기요양보험료, 산업안전보건관리비, 퇴직공제부금비 합계) "
+    "10. 적격심사 및 낙찰자 결정 가. 예정가격이 100억원 미만인 경우에는 입찰가격이 예정가격 중 "
+    "재료비‧노무비‧경비 및 이에 대한 부가가치세를 합산한 금액[낙찰제외기준금액에 대하여 기초금액 대비 "
+    "예정가격 사정율을 적용한 금액]의 98% 미만인 경우에는 낙찰자 및 심사대상에서 제외됩니다. "
+    "※ 낙찰제외기준금액 : 3,166,238,232원(기초금액 중 재료비·노무비·경비 및 이에 대한 부가가치세를 "
+    "합산한 금액)")
+
+
+def test_cost_terms_colon_form():
+    r = L.extract_cost_terms(_GONGSA)
+    assert (r["a_amount"], r["excl_base"], r["rule98_eok"]) == (173855737, 3166238232, 100)
+    assert r["cost_note"] == "A금액 ok · 낙찰제외기준금액 ok · 98% 기준 100억 미만"
+
+
+def test_cost_terms_parenthesis_and_trailing_amount_forms():
+    """「낙찰제외기준금액(N원)에 대하여」(2604518) · A금액 설명 끝의 「합계(N원)」 꼴."""
+    t = ("A금액(가격심사제외 금액) : 국민연금, 건강보험, 퇴직공제부금비, 노인장기요양보험, "
+         "산업안전보건관리비의 합계(709,179,654원) 나. 기초금액은 … 가. 예정가격이 100억원 미만인 "
+         "경우에는 … 금액[낙찰제외기준금액(8,684,817,477원)에 대하여 기초금액 대비 예정가격 사정율을 "
+         "적용한 금액]의 98% 미만인 경우에는 낙찰자 및 심사대상에서 제외됩니다. ※ 낙찰제외기준금액 : "
+         "기초금액 중 재료비·노무비·경비 및 이에 대한 부가가치세를 합산한 금액 나. 본 공사의 "
+         "적격심사는 … 추정가격 100억원 미만 50억원 이상인 공사의 평가기준")
+    r = L.extract_cost_terms(t)
+    assert (r["a_amount"], r["excl_base"], r["rule98_eok"]) == (709179654, 8684817477, 100)
+
+
+def test_cost_terms_service_notice_has_none():
+    r = L.extract_cost_terms("낙찰하한율 : 88.745% 용역 적격심사 세부기준에 따라 …")
+    assert (r["a_amount"], r["excl_base"], r["rule98_eok"]) == (None, None, None)
+    assert r["cost_note"] == "A금액 없음 · 낙찰제외기준금액 없음 · 98% 기준 없음"
+    assert L.extract_cost_terms(None)["a_amount"] is None
+
+
+def test_cost_terms_ambiguous_values_are_dropped():
+    """값이 둘 이상이면 고르지 않는다 — 금액 하나 차이가 하한선을 옮긴다."""
+    t = _GONGSA + " ※ A금액(가격점수제외금액) : 180,000,000원"
+    r = L.extract_cost_terms(t)
+    assert r["a_amount"] is None and r["excl_base"] == 3166238232
+    assert r["cost_note"].startswith("A금액 여러 값")
+
+
+def test_cost_terms_98_phrase_without_price_limit_is_zero():
+    """98% 문구는 있는데 「예정가격이 N억원 미만」이 없거나 둘 이상이면 0(엔진은 적용으로 본다)."""
+    t = _GONGSA.replace("예정가격이 100억원 미만인 경우에는", "다음의 경우에는")
+    assert L.extract_cost_terms(t)["rule98_eok"] == 0
+    t2 = _GONGSA + " 예정가격이 300억원 미만인 공사"
+    assert L.extract_cost_terms(t2)["rule98_eok"] == 0
+    # 98% 문구가 없으면 None — 복수예비가격의 「98%~102%」는 98% 기준이 아니다
+    t3 = "복수예비가격은 기초금액에서 A금액을 제외한 금액의 98%~102% 범위 … 낙찰제외기준금액 : 1,000,000,000원"
+    assert L.extract_cost_terms(t3)["rule98_eok"] is None
+
+
+def test_cost_terms_several_amounts_after_one_label_are_held():
+    """이름표 뒤에 항목별 금액 · 기초금액이 먼저 나오면 고르지 않는다(타스 10차)."""
+    t = ("※ A금액(가격점수제외금액) : 국민연금 12,345,678원, 건강보험 23,456,789원 … 합산액(173,855,737원) "
+         "예정가격이 100억원 미만인 경우에는 … 98% 미만인 경우에는 낙찰자 및 심사대상에서 제외 "
+         "※ 낙찰제외기준금액 : 3,166,238,232원")
+    r = L.extract_cost_terms(t)
+    assert r["a_amount"] is None and r["excl_base"] == 3166238232
+    assert r["cost_note"].startswith("A금액 여러 금액")
+    t2 = ("※ A금액(가격점수제외금액) : 173,855,737원 … 예정가격이 100억원 미만인 경우에는 … 98% 미만인 "
+          "경우에는 제외 ※ 낙찰제외기준금액 : 기초금액(4,625,000,000원) 중 재료비·노무비·경비 … "
+          "합산한 금액(3,166,238,232원)")
+    r2 = L.extract_cost_terms(t2)
+    assert r2["a_amount"] == 173855737 and r2["excl_base"] is None
+    assert "낙찰제외기준금액 여러 금액" in r2["cost_note"]
+
+
+def test_cost_terms_window_stops_at_next_label():
+    """A금액 바로 뒤에 낙찰제외기준금액이 이어져도 그 금액을 A금액 쪽에 세지 않는다."""
+    t = ("※ A금액(가격점수제외금액) : 173,855,737원 ※ 낙찰제외기준금액 : 3,166,238,232원 "
+         "예정가격이 100억원 미만인 경우에는 … 98% 미만인 경우에는 제외")
+    r = L.extract_cost_terms(t)
+    assert (r["a_amount"], r["excl_base"], r["rule98_eok"]) == (173855737, 3166238232, 100)

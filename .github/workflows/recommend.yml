@@ -12,6 +12,11 @@ on:
   schedule:
     - cron: '30 14 * * 1-5'   # 23:30 KST 평일 — 안전망
   workflow_dispatch:
+    inputs:
+      lh_open_backfill:
+        description: 'LH 개찰결과를 지난 150일 치까지 메운다 (처음 한 번 · 최대 22분)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,7 +28,7 @@ concurrency:
 jobs:
   recommend:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +57,17 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python -m scripts.lh_notice_lower
         timeout-minutes: 12
+        continue-on-error: true
+
+      # LH 시설공사는 1순위가 실제 하한선(낙찰하한율선 · 98% 선) 바로 위에 붙는다 —
+      # 같은 공종의 과거 개찰결과로 「하한선 위 얼마」를 잡는다 (2026-12-15).
+      # 실패해도 추천 계산은 진행 — 그때는 전에 모아 둔 개찰결과로 계산한다.
+      - name: LH 개찰결과 모으기
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          LH_OPEN_BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.lh_open_backfill && '1' || '0' }}
+        run: python -m scripts.lh_open_results
+        timeout-minutes: 24
         continue-on-error: true
 
       - name: 추천 계산

@@ -46,7 +46,8 @@ def test_process_success_resets_tries():
     assert key == "ok" and row["bid_no"] == "2604254" and row["tries"] == 0
     assert row["lower_rate"] == 87.495 and row["parser_ver"] == L.PARSER_VERSION
     assert set(row) == {"bid_no", "bid_degree", "job_code", "lower_rate", "status",
-                        "file_name", "note", "parser_ver", "tries"}
+                        "file_name", "note", "parser_ver", "tries",
+                        "a_amount", "excl_base", "rule98_eok"}
 
 
 def test_process_keeps_previous_value_on_failure_before_degree_known():
