@@ -19,7 +19,8 @@
 
 confidence: high(기관 세그먼트 + 하한율 확신 ≥70%) / medium(유형·밴드 세그먼트) / low(그 외)
 대상: 나라장터(g2b_api_*)·LH(lh_api) 진행중 공고, 공종 물품/공사/용역, 추정가격 존재.
-  LH (2026-12-15): 공고에 낙찰하한율이 없어 하한율은 추정 폴백, 낙찰방식 게이트는
+  LH (2026-12-15): 공고마다 자체 기준으로 낙찰하한율을 정해 나라장터 기록으로 짐작할 수
+  없다 — 공고 하한율(win_lower_rate)이 있는 건만 추천한다. 낙찰방식 게이트는
   낙찰자선정방법(sunjungNm), 기초금액은 공고값(fdmtlAmt). LH 개찰결과는 아직 안 모아
   학습·채점은 나라장터 기록(기관유형 세그먼트)을 준용한다.
 
@@ -28,9 +29,7 @@ Usage (DATABASE_URL 필요 — Actions):
 """
 from __future__ import annotations
 
-import heapq
 import json
-import math
 import os
 import statistics
 import sys
@@ -260,87 +259,11 @@ def load_seg_feedback(cur) -> dict[str, str]:
         return {}
 
 
-# ── LH 하한율 추정 (2026-12-15) ──────────────────────────────────────────
-# LH 공고(API)에는 낙찰하한율이 없다. 과거 낙찰기록 최빈값(book.est_lower)은
-# 기관 유형·시기가 섞여 제도가 바뀐 뒤에도 옛 값을 낼 수 있어, LH 는 먼저
-# "지금 진행 중인 나라장터 공기업 적격심사 공고에 실제로 걸린 하한율" 중 같은 공종·
-# 추정가격이 가까운(1/3~3배) 이웃의 최빈값을 쓴다(하한율 구간은 추정가격으로 갈린다).
-# 이웃이 모자라거나 최빈 비중이 낮으면 기존 최빈 추정으로 내려간다. 매 실행 자기 검증을 찍는다.
-LH_LOWER_K = 9
-LH_LOWER_MIN_SHARE = 0.6
-# 이웃으로 인정하는 추정가격 차이 — 대상의 1/3~3배 안 (2026-12-15 타스 6차).
-# 그 안에 k건이 없으면 이웃 추정을 하지 않는다 (소액 공고 하한율을 큰 공고에 빌리지 않게).
-LH_LOWER_MAX_RATIO = 3.0
-# 정상 하한율 범위(%) — 적격심사 하한율은 이 안에 든다. 단위가 다른 값(0.87745 등)을 거른다.
-LH_LOWER_RANGE = (70.0, 100.0)
-CUR_LOWER_OTYPE = "공기업·공단"
-
-
-def load_current_lower(cur) -> dict[str, list[tuple[int, float, str]]]:
-    """진행중 나라장터 공기업 적격심사 공고의 (추정가격, 공고 하한율, 금액밴드) — 공종별.
-    대상 공고(load_active_bids)와 같은 날짜 조건 — 마감일이 오늘(KST) 이후인 것만.
-    낙찰방법에 '적격'이 든 것 · 정상 하한율 범위만 (2026-12-15 타스 6차)."""
-    today = (datetime.now(timezone.utc) + timedelta(hours=9)).date().isoformat()
-    lo, hi = LH_LOWER_RANGE
-    cur.execute(
-        "SELECT org_name, bid_type, estimated_price, base_price, win_lower_rate "
-        "FROM bid_announcements "
-        "WHERE source LIKE 'g2b_api%%' AND win_lower_rate IS NOT NULL "
-        "  AND win_lower_rate >= %s AND win_lower_rate < %s "
-        "  AND decision_method LIKE '%%적격%%' "
-        "  AND estimated_price > 0 AND bid_type = ANY(%s) "
-        "  AND close_date IS NOT NULL AND SUBSTR(REPLACE(close_date,'/','-'),1,10) >= %s",
-        (lo, hi, list(BID_TYPE_MAP), today))
-    out: dict[str, list[tuple[int, float, str]]] = defaultdict(list)
-    for r in cur.fetchall():
-        if org_type(r["org_name"]) != CUR_LOWER_OTYPE:
-            continue
-        out[BID_TYPE_MAP[r["bid_type"]]].append(
-            (int(r["estimated_price"]), float(r["win_lower_rate"]),
-             amount_band(r["base_price"]) if r["base_price"] else ""))
-    return out
-
-
-def est_lower_current(pool: dict, div: str, presmpt: int | None,
-                      k: int = LH_LOWER_K,
-                      max_ratio: float = LH_LOWER_MAX_RATIO) -> tuple[float, float, int] | None:
-    """추정가격이 가장 가까운 공기업 공고 k건의 하한율 최빈 → (하한율, 최빈 비중, k).
-    이웃은 추정가격이 대상의 1/max_ratio~max_ratio배 안인 공고만 — 그 안에 k건이 없으면 None."""
-    items = (pool or {}).get(div) or []
-    if not presmpt or presmpt <= 0 or len(items) < k:
-        return None
-    lp = math.log(presmpt)
-    lim = math.log(max_ratio) + 1e-12
-    cand = [t for t in items if abs(math.log(t[0]) - lp) <= lim]
-    if len(cand) < k:
-        return None
-    near = heapq.nsmallest(k, cand, key=lambda t: abs(math.log(t[0]) - lp))
-    mode, cnt = Counter(round(t[1], 3) for t in near).most_common(1)[0]
-    return mode, cnt / k, k
-
-
-def validate_current_lower(pool: dict, book: "SegmentBook", k: int = LH_LOWER_K,
-                           max_n: int = 400) -> dict[str, tuple[int, int, int, int]]:
-    """자기 검증 — 공고 하한율이 있는 공기업 공고에서 한 건씩 빼고 추정해 맞힌 건수.
-    공종 → (검증 건수, 이웃 추정 적중, 이웃 추정 발행[비중 기준 통과], 기존 최빈 추정 적중)."""
-    out = {}
-    for div, items in (pool or {}).items():
-        if len(items) <= k:
-            continue
-        step = max(1, len(items) // max_n)
-        n = hit = issued = hit_book = 0
-        for i in range(0, len(items), step):
-            p, lw, band = items[i]
-            rest = items[:i] + items[i + 1:]
-            est = est_lower_current({div: rest}, div, p, k)
-            n += 1
-            if est and est[1] >= LH_LOWER_MIN_SHARE:
-                issued += 1
-                hit += round(est[0], 3) == round(lw, 3)
-            b = book.est_lower(div, band or amount_band(p * book.ratio(div)))[0]
-            hit_book += b is not None and round(b, 3) == round(lw, 3)
-        out[div] = (n, hit, issued, hit_book)
-    return out
+# ── LH 하한율 (2026-12-15) ───────────────────────────────────────────────
+# LH 는 공고마다 자체 기준(용역적격심사기준 한시적 운영방안 등)으로 낙찰하한율을 정한다.
+# 공고문 실측(2026-12-15, 20건): 84.995 · 87.495 · 88.745 · 89.745% — 같은 공종·비슷한
+# 금액에서도 갈린다. 나라장터 기록으로 짐작한 값은 1%p 넘게 어긋나 하한 미달(적격심사
+# 제외)이 될 수 있어, LH 는 공고 하한율(win_lower_rate)이 있을 때만 추천한다.
 
 
 def load_active_bids(cur) -> list[dict]:
@@ -358,8 +281,7 @@ def load_active_bids(cur) -> list[dict]:
 
 def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = None,
               cell_corr: dict[tuple[str, str], float] | None = None,
-              strict_cells: set[tuple[str, str]] | None = None,
-              current_lower: dict | None = None) -> dict | None:
+              strict_cells: set[tuple[str, str]] | None = None) -> dict | None:
     div = BID_TYPE_MAP.get(bid["bid_type"])
     if not div:
         return None
@@ -381,17 +303,13 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
     # ② 낙찰하한율: 공고 실제값 우선 (sucsfbidLwltRate), 없으면 최빈 추정 폴백
     actual_lower = bid.get("win_lower_rate")
     is_lh = bid.get("source") == "lh_api"
+    if is_lh and not actual_lower:
+        return None  # LH 는 공고 하한율이 있을 때만 (위 「LH 하한율」)
     lower_src = "공고" if actual_lower else "추정"
     if actual_lower:
         lower, lower_conf, lower_n = float(actual_lower), 1.0, 0
     else:
-        cur_est = (est_lower_current(current_lower, div, presmpt)
-                   if is_lh and current_lower else None)
-        if cur_est and cur_est[1] >= LH_LOWER_MIN_SHARE:
-            lower, lower_conf, lower_n = cur_est
-            lower_src = "추정(현행 공기업 공고)"
-        else:
-            lower, lower_conf, lower_n = book.est_lower(div, band)
+        lower, lower_conf, lower_n = book.est_lower(div, band)
     if lower is None:
         return None
     otype = org_type(bid.get("org_name"))
@@ -530,19 +448,12 @@ def main() -> int:
             logger.info("학습 %d건 / 대상 공고 %d건", len(results), len(bids))
 
             lh_bids = [b for b in bids if b["source"] == "lh_api"]
-            current_lower = load_current_lower(cur) if lh_bids else None
             if lh_bids:
                 print(f"[recommend_engine] LH 대상 {len(lh_bids)}건 · 선정방법 "
-                      f"{dict(Counter(b.get('decision_method') or '(빈값)' for b in lh_bids).most_common(6))}")
-                print(f"[recommend_engine] 현행 공기업 공고 하한율 풀: "
-                      + ", ".join(f"{d} {len(v)}건" for d, v in sorted(current_lower.items())))
-                for d, (n, hit, issued, hit_book) in sorted(
-                        validate_current_lower(current_lower, book).items()):
-                    print(f"[recommend_engine] 하한율 자기검증 {d}: {n}건 중 "
-                          f"이웃추정 발행 {issued}·적중 {hit} ({hit / issued * 100 if issued else 0:.1f}%)"
-                          f" | 기존 최빈추정 적중 {hit_book} ({hit_book / n * 100 if n else 0:.1f}%)")
+                      f"{dict(Counter(b.get('decision_method') or '(빈값)' for b in lh_bids).most_common(6))}"
+                      f" · 공고 하한율 있음 {sum(1 for b in lh_bids if b.get('win_lower_rate'))}건")
 
-            recs = [r for r in (recommend(b, book, feedback, cell_corr, strict_cells, current_lower)
+            recs = [r for r in (recommend(b, book, feedback, cell_corr, strict_cells)
                                 for b in bids) if r]
             if lh_bids:
                 lh_recs = [r for r in recs if r["source"] == "lh_api"]
