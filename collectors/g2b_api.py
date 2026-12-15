@@ -13,11 +13,13 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from utils.logger import get_logger
-from collectors.base import http_get_json
+from collectors.base import http_get_json, split_range, list_body
 
 logger = get_logger("bid_collector.g2b_api")
 
 BASE_URL = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService"
+# 조달청 공지(2026-11-10): 전체 오퍼레이션 요청 조회기간 1개월 → 7일. 넘으면 나눠 묻는다.
+MAX_RANGE_DAYS = 7
 
 OPERATIONS: dict[str, tuple[str, str]] = {
     "g2b_api_thng":    ("getBidPblancListInfoThng",    "물품"),
@@ -122,7 +124,9 @@ def fetch_operation(
         logger.exception("g2b_api first-page failed: op=%s", operation)
         return rows
 
-    body = first.get("response", {}).get("body", {})
+    body = list_body(logger, f"g2b_api {operation}", first, inqry_bgn, inqry_end)
+    if body is None:
+        return rows
     total = int(body.get("totalCount") or 0)
     items = _extract_items(body)
     rows.extend(r for r in (_normalize(i, source, bid_type) for i in items) if r)
@@ -138,7 +142,10 @@ def fetch_operation(
         except Exception:
             logger.exception("g2b_api page failed: op=%s pageNo=%d", operation, page_no)
             continue
-        items = _extract_items(data.get("response", {}).get("body", {}))
+        body = list_body(logger, f"g2b_api {operation} p{page_no}", data, inqry_bgn, inqry_end)
+        if body is None:
+            continue
+        items = _extract_items(body)
         rows.extend(r for r in (_normalize(i, source, bid_type) for i in items) if r)
 
     logger.info("g2b_api %s: fetched %d/%d across %d pages",
@@ -189,14 +196,18 @@ def fetch_base_amounts(
         except Exception:
             logger.exception("bsis first page failed: %s", op)
             continue
-        body = first.get("response", {}).get("body", {})
+        body = list_body(logger, f"g2b bsis {op}", first, inqry_bgn, inqry_end)
+        if body is None:
+            continue
         total = int(body.get("totalCount") or 0)
         pages = min(math.ceil(total / page_size) if total else 0, 30) or 1
         items = _extract_items(body)
         for page_no in range(2, pages + 1):
             try:
                 data = http_client(url, {**params, "pageNo": page_no}, sleep_seconds=sleep_seconds)
-                items += _extract_items(data.get("response", {}).get("body", {}))
+                body_p = list_body(logger, f"g2b bsis {op} p{page_no}", data, inqry_bgn, inqry_end)
+                if body_p is not None:
+                    items += _extract_items(body_p)
             except Exception:
                 logger.exception("bsis page failed: %s p=%d", op, page_no)
         for it in items:
@@ -231,26 +242,33 @@ def collect_all(
 
     inqry_bgn, inqry_end = _yesterday_range(now, lookback_days)
     logger.info("g2b_api collection range: %s ~ %s", inqry_bgn, inqry_end)
+    # 조달청 조회기간 상한(7일)을 넘으면 나눠 묻는다 — 7일 이하면 지금처럼 한 번.
+    chunks = split_range(inqry_bgn, inqry_end, MAX_RANGE_DAYS)
+    if len(chunks) > 1:
+        logger.info("g2b_api 조회기간 %d일 상한으로 %d번 나눠 조회: %s",
+                    MAX_RANGE_DAYS, len(chunks), chunks)
 
     all_rows: list[dict] = []
     op_items = list(OPERATIONS.items())
 
     def _one(source: str, operation: str, bid_type: str) -> list[dict]:
-        try:
-            return fetch_operation(
-                service_key=service_key,
-                operation=operation,
-                bid_type=bid_type,
-                source=source,
-                inqry_bgn=inqry_bgn,
-                inqry_end=inqry_end,
-                page_size=page_size,
-                sleep_seconds=sleep_seconds,
-                http_client=http_client,
-            )
-        except Exception:
-            logger.exception("g2b_api operation crashed: %s", operation)
-            return []
+        rows: list[dict] = []
+        for c_bgn, c_end in chunks:
+            try:
+                rows.extend(fetch_operation(
+                    service_key=service_key,
+                    operation=operation,
+                    bid_type=bid_type,
+                    source=source,
+                    inqry_bgn=c_bgn,
+                    inqry_end=c_end,
+                    page_size=page_size,
+                    sleep_seconds=sleep_seconds,
+                    http_client=http_client,
+                ))
+            except Exception:
+                logger.exception("g2b_api operation crashed: %s (%s~%s)", operation, c_bgn, c_end)
+        return rows
 
     with ThreadPoolExecutor(max_workers=len(op_items)) as pool:
         futures = [
@@ -262,9 +280,11 @@ def collect_all(
 
     # 기초금액·예가범위 병합 (실패해도 공고 수집엔 영향 없음)
     try:
-        bsis = fetch_base_amounts(service_key, inqry_bgn, inqry_end,
-                                  page_size=page_size, sleep_seconds=sleep_seconds,
-                                  http_client=http_client)
+        bsis: dict[str, dict] = {}
+        for c_bgn, c_end in chunks:
+            bsis.update(fetch_base_amounts(service_key, c_bgn, c_end,
+                                           page_size=page_size, sleep_seconds=sleep_seconds,
+                                           http_client=http_client))
         hit = 0
         for r in all_rows:
             b = bsis.get(r["bid_no"])

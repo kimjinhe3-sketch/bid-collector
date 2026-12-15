@@ -141,3 +141,15 @@ def test_sends_correct_params():
     assert p["inqryDiv"] == 1
     assert "inqryBgnDt" in p
     assert "inqryEndDt" in p
+
+
+def test_collect_all_splits_lookback_over_seven_days():
+    """조달청 조회기간 상한 7일(2026-11-11~) — 14일 구간은 7일씩 두 번 묻는다."""
+    from datetime import datetime
+    empty = {"response": {"header": {"resultCode": "00"}, "body": {"items": [], "totalCount": 0}}}
+    client = _client(empty)
+    prvt_api.collect_all(service_key="K", page_size=100, sleep_seconds=0, lookback_days=14,
+                         now=datetime(2026, 12, 15, 11, 0), http_client=client)
+    ranges = {(c["inqryBgnDt"], c["inqryEndDt"]) for c in client.calls}
+    assert ranges == {("202612010000", "202612072359"), ("202612080000", "202612142359")}
+    assert len(client.calls) == 4 * 2

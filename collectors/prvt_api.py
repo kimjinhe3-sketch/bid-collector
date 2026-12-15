@@ -32,11 +32,13 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from utils.logger import get_logger
-from collectors.base import http_get_json
+from collectors.base import http_get_json, split_range, list_body
 
 logger = get_logger("bid_collector.prvt_api")
 
 BASE_URL = "https://apis.data.go.kr/1230000/ao/PrvtBidNtceService"
+# 조달청 공지(2026-11-11): 전체 오퍼레이션 요청 조회기간 1년 → 7일. 넘으면 나눠 묻는다.
+MAX_RANGE_DAYS = 7
 
 # (operation_path, source_key, bid_type_label)
 OPERATIONS: list[tuple[str, str, str]] = [
@@ -161,7 +163,9 @@ def _fetch_operation(
         logger.exception("prvt_api first-page failed: op=%s", operation)
         return rows
 
-    body = first.get("response", {}).get("body", {})
+    body = list_body(logger, f"prvt_api {operation}", first, inqry_bgn, inqry_end)
+    if body is None:
+        return rows
     total = int(body.get("totalCount") or 0)
     items = _extract_items(body)
     rows.extend(r for r in (_normalize(i, source, bid_type) for i in items) if r)
@@ -177,7 +181,9 @@ def _fetch_operation(
         except Exception:
             logger.exception("prvt_api page failed: op=%s pageNo=%d", operation, page_no)
             continue
-        body = data.get("response", {}).get("body", {})
+        body = list_body(logger, f"prvt_api {operation} p{page_no}", data, inqry_bgn, inqry_end)
+        if body is None:
+            continue
         items = _extract_items(body)
         rows.extend(r for r in (_normalize(i, source, bid_type) for i in items) if r)
 
@@ -202,25 +208,32 @@ def collect_all(
         return []
     inqry_bgn, inqry_end = _yesterday_range(now, lookback_days)
     logger.info("prvt_api collection range: %s ~ %s", inqry_bgn, inqry_end)
+    # 조달청 조회기간 상한(7일)을 넘으면 나눠 묻는다 — 7일 이하면 지금처럼 한 번.
+    chunks = split_range(inqry_bgn, inqry_end, MAX_RANGE_DAYS)
+    if len(chunks) > 1:
+        logger.info("prvt_api 조회기간 %d일 상한으로 %d번 나눠 조회: %s",
+                    MAX_RANGE_DAYS, len(chunks), chunks)
 
     all_rows: list[dict] = []
 
     def _one(operation: str, source: str, bid_type: str) -> list[dict]:
-        try:
-            return _fetch_operation(
-                service_key=service_key,
-                operation=operation,
-                source=source,
-                bid_type=bid_type,
-                inqry_bgn=inqry_bgn,
-                inqry_end=inqry_end,
-                page_size=page_size,
-                sleep_seconds=sleep_seconds,
-                http_client=http_client,
-            )
-        except Exception:
-            logger.exception("prvt_api operation crashed: %s", operation)
-            return []
+        rows: list[dict] = []
+        for c_bgn, c_end in chunks:
+            try:
+                rows.extend(_fetch_operation(
+                    service_key=service_key,
+                    operation=operation,
+                    source=source,
+                    bid_type=bid_type,
+                    inqry_bgn=c_bgn,
+                    inqry_end=c_end,
+                    page_size=page_size,
+                    sleep_seconds=sleep_seconds,
+                    http_client=http_client,
+                ))
+            except Exception:
+                logger.exception("prvt_api operation crashed: %s (%s~%s)", operation, c_bgn, c_end)
+        return rows
 
     with ThreadPoolExecutor(max_workers=len(OPERATIONS)) as pool:
         futures = [pool.submit(_one, op, src, bt)
