@@ -5,6 +5,7 @@ LH 는 공고마다 자체 기준으로 낙찰하한율을 정해(공고문 실�
 """
 import json
 
+from collectors import lh_notice
 from scripts import recommend_engine as re_
 
 
@@ -96,3 +97,36 @@ def test_lh_never_high_even_with_announced_lower():
     assert rec["confidence"] == "medium"
     g2b = {**lh, "source": "g2b_api_cnstwk"}
     assert re_.recommend(g2b, book)["confidence"] == "high"
+
+
+class _Cur:
+    def __init__(self, rows):
+        self.rows, self.sql, self.params = rows, None, None
+
+    def execute(self, sql, params=None):
+        self.sql, self.params = sql, params
+
+    def fetchall(self):
+        return self.rows
+
+
+def test_load_active_bids_takes_lh_lower_from_notice_cache():
+    """LH 하한율은 공고문 캐시(lh_notice_lower, status='ok')에서 win_lower_rate 자리로 붙인다
+    — 나라장터 공고값이 있으면 그것이 먼저."""
+    cur = _Cur([{"source": "lh_api", "bid_no": "2604525", "win_lower_rate": None}])
+    assert re_.load_active_bids(cur)[0]["bid_no"] == "2604525"
+    sql = " ".join(cur.sql.split())
+    assert "LEFT JOIN lh_notice_lower n" in sql
+    assert "a.source = 'lh_api' AND n.bid_no = a.bid_no AND n.status = 'ok'" in sql
+    assert "COALESCE(a.win_lower_rate, n.lower_rate) AS win_lower_rate" in sql
+    assert "AND n.checked_at >= NOW() - (%s * INTERVAL '1 hour')" in sql   # 오래된 값은 안 씀
+    assert cur.params[0] == lh_notice.FRESH_HOURS == 96
+    assert re_.SOURCE_SQL.replace("source", "a.source") in sql
+    assert " source " not in sql.replace("a.source", "")       # 모호한 열 이름 없음
+
+
+def test_lh_lower_from_db_decimal_is_used():
+    from decimal import Decimal
+    book = re_.SegmentBook(_results())
+    rec = re_.recommend({**LH_BID, "win_lower_rate": Decimal("88.7450")}, book)
+    assert rec["est_lower_rate"] == 88.745 and rec["rec_bid_rate"] >= 88.745

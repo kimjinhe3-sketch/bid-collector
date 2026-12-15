@@ -23,7 +23,7 @@ concurrency:
 jobs:
   recommend:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,6 +43,15 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python -m scripts.score_recommendations
+        continue-on-error: true
+
+      # LH 는 공고마다 낙찰하한율이 달라(84.995~89.745%) 입찰공고문에서 읽는다 (2026-12-15).
+      # 실패해도 추천 계산은 진행 — 그때 LH 는 전에 읽어 둔 값이 있는 공고만 추천된다.
+      - name: LH 입찰공고문 낙찰하한율 읽기
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python -m scripts.lh_notice_lower
+        timeout-minutes: 12
         continue-on-error: true
 
       - name: 추천 계산

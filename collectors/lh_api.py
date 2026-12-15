@@ -11,7 +11,8 @@ Endpoint: https://apis.data.go.kr/B552555/OpenBidInfoList/getOpenBidInfo
 AI 추천용 공고 값 (2026-12-15):
   기초금액(fdmtlAmt) → base_price, 낙찰자선정방법(sunjungNm) → decision_method,
   업무구분(cstrtnJobGbNm) → bid_type.
-  공고 낙찰하한율은 이 API 에 없음 → 추천 엔진이 과거 낙찰기록 최빈값으로 추정.
+  공고 낙찰하한율은 이 API 에 없음 → 입찰공고문 본문에서 읽는다
+  (collectors/lh_notice.py · scripts/lh_notice_lower.py — 추천 계산 앞 단계).
 """
 from __future__ import annotations
 

@@ -20,7 +20,8 @@
 confidence: high(기관 세그먼트 + 하한율 확신 ≥70%) / medium(유형·밴드 세그먼트) / low(그 외)
 대상: 나라장터(g2b_api_*)·LH(lh_api) 진행중 공고, 공종 물품/공사/용역, 추정가격 존재.
   LH (2026-12-15): 공고마다 자체 기준으로 낙찰하한율을 정해 나라장터 기록으로 짐작할 수
-  없다 — 공고 하한율(win_lower_rate)이 있는 건만 추천한다. 낙찰방식 게이트는
+  없다 — 입찰공고문에서 읽은 하한율(lh_notice_lower, scripts/lh_notice_lower.py)이
+  있는 건만 추천한다. 낙찰방식 게이트는
   낙찰자선정방법(sunjungNm), 기초금액은 공고값(fdmtlAmt). LH 개찰결과는 아직 안 모아
   학습·채점은 나라장터 기록(기관유형 세그먼트)을 준용한다.
 
@@ -40,6 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.logger import setup_logger, get_logger  # noqa: E402
 from scripts.analyze_patterns import org_type, amount_band  # noqa: E402
+from collectors import lh_notice  # noqa: E402
 
 EOK = 100_000_000
 
@@ -263,19 +265,27 @@ def load_seg_feedback(cur) -> dict[str, str]:
 # LH 는 공고마다 자체 기준(용역적격심사기준 한시적 운영방안 등)으로 낙찰하한율을 정한다.
 # 공고문 실측(2026-12-15, 20건): 84.995 · 87.495 · 88.745 · 89.745% — 같은 공종·비슷한
 # 금액에서도 갈린다. 나라장터 기록으로 짐작한 값은 1%p 넘게 어긋나 하한 미달(적격심사
-# 제외)이 될 수 있어, LH 는 공고 하한율(win_lower_rate)이 있을 때만 추천한다.
+# 제외)이 될 수 있어, LH 는 입찰공고문에서 읽은 하한율이 있을 때만 추천한다.
+# 공고문 값은 lh_notice_lower 캐시(추천 계산 앞 단계가 채움)에서 load_active_bids 가
+# win_lower_rate 자리로 붙인다 — 공고 표는 수집 때마다 덮어써지므로 따로 둔다.
+# 마지막 확인이 lh_notice.FRESH_HOURS 를 넘은 값은 쓰지 않는다(정정공고를 못 봤을 수 있다).
 
 
 def load_active_bids(cur) -> list[dict]:
     today = (datetime.now(timezone.utc) + timedelta(hours=9)).date().isoformat()
     cur.execute(
-        "SELECT source, bid_no, title, org_name, bid_type, estimated_price, "
-        "       win_lower_rate, base_price, decision_method "
-        "FROM bid_announcements "
-        f"WHERE {SOURCE_SQL} AND estimated_price > 0 "
-        "  AND bid_type = ANY(%s) "
-        "  AND close_date IS NOT NULL AND SUBSTR(REPLACE(close_date,'/','-'),1,10) >= %s",
-        (list(BID_TYPE_MAP), today))
+        "SELECT a.source, a.bid_no, a.title, a.org_name, a.bid_type, a.estimated_price, "
+        "       COALESCE(a.win_lower_rate, n.lower_rate) AS win_lower_rate, "
+        "       a.base_price, a.decision_method "
+        "FROM bid_announcements a "
+        "LEFT JOIN lh_notice_lower n "
+        "  ON a.source = 'lh_api' AND n.bid_no = a.bid_no AND n.status = 'ok' "
+        "  AND n.checked_at >= NOW() - (%s * INTERVAL '1 hour') "
+        f"WHERE {SOURCE_SQL.replace('source', 'a.source')} AND a.estimated_price > 0 "
+        "  AND a.bid_type = ANY(%s) "
+        "  AND a.close_date IS NOT NULL "
+        "  AND SUBSTR(REPLACE(a.close_date,'/','-'),1,10) >= %s",
+        (lh_notice.FRESH_HOURS, list(BID_TYPE_MAP), today))
     return [dict(r) for r in cur.fetchall()]
 
 
@@ -304,7 +314,7 @@ def recommend(bid: dict, book: SegmentBook, feedback: dict[str, str] | None = No
     actual_lower = bid.get("win_lower_rate")
     is_lh = bid.get("source") == "lh_api"
     if is_lh and not actual_lower:
-        return None  # LH 는 공고 하한율이 있을 때만 (위 「LH 하한율」)
+        return None  # LH 는 공고문 하한율이 있을 때만 (위 「LH 하한율」)
     lower_src = "공고" if actual_lower else "추정"
     if actual_lower:
         lower, lower_conf, lower_n = float(actual_lower), 1.0, 0
@@ -429,6 +439,7 @@ def main() -> int:
     try:
         with conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
+            cur.execute(lh_notice.DDL)
             results = load_results(cur)
             if len(results) < 50:
                 logger.warning("학습 표본 부족(%d) — 추천 생략", len(results))
